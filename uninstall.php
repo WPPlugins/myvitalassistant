@@ -2,8 +2,8 @@
 /**
  * Uninstall cleanup. The readme promises that removing the plugin removes
  * everything it stored, and this is that promise kept: the settings, the
- * stray-tag flag, the capture log, the burst-cap transient, and the daily
- * schedule. There is nothing else; the plugin creates no tables.
+ * stray-tag flag, the capture log, the burst-cap and cached form list
+ * transients, and the daily schedule. There is nothing else; the plugin creates no tables.
  *
  * Both prefixes are cleaned on purpose: versions before 1.5.0 stored under
  * a three character prefix, and a site that uninstalls without ever
@@ -28,3 +28,4 @@ foreach (['myvita', 'mva'] as $myvita_old_prefix) {
     }
 }
 delete_transient('myvita_optin_burst');
+delete_transient('myvita_forms');

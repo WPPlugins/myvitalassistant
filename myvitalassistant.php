@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MyVitalAssistant
  * Description:       Serves MyVitalAssistant's ad-attribution tracking from your own domain, so Safari stops deleting your visitors' attribution after seven days. Captures form submissions from Contact Form 7, WPForms, Gravity Forms, Fluent Forms, Ninja Forms, Formidable, Elementor, and Keap's own Opt-in Forms plugin so attribution reaches your CRM without any field wiring.
- * Version:           1.5.4
+ * Version:           1.6.1
  * Plugin URI:        https://help.myvitalassistant.com/cookie-lifetime
  * Requires at least: 6.3
  * Requires PHP:      7.4
@@ -46,7 +46,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-const MYVITA_VERSION        = '1.5.4';
+const MYVITA_VERSION        = '1.6.1';
 const MYVITA_PREFIX         = '/vt';
 const MYVITA_DEFAULT_ORIGIN = 'https://t.myvitalassistant.com';
 const MYVITA_TIMEOUT        = 5;
@@ -112,6 +112,11 @@ function myvita_options(): array
         // Order sync is what leads to writes into a CRM and a ledger, so it
         // is opt in per site and takes a deliberate act to switch on.
         'ingest'    => isset($saved['ingest']) ? trim((string) $saved['ingest']) : '',
+        // Minted by the collector when this site linked and handed back once.
+        // Nobody types it. It is what lets the site READ its own account's
+        // form list; everything else the plugin sends is a write of a
+        // timestamp against an id that is already public.
+        'token'     => isset($saved['token']) ? trim((string) $saved['token']) : '',
         'origin'    => isset($saved['origin']) && $saved['origin'] !== ''
             ? untrailingslashit((string) $saved['origin'])
             : MYVITA_DEFAULT_ORIGIN,
@@ -312,6 +317,243 @@ function myvita_host(): string
  */
 add_action('wp_enqueue_scripts', 'myvita_enqueue_tag');
 
+/* -------------------------------------------------------------------------
+ * Tracking forms
+ * ---------------------------------------------------------------------- */
+
+/**
+ * The forms this account has, for the shortcode and the editor picker.
+ *
+ * Cached, because it is read on every post edit screen and the answer
+ * changes about as often as somebody builds a form. Twelve hours, cleared
+ * on relink and clearable by hand from the settings page, so a form built
+ * five minutes ago is never more than one click away.
+ *
+ * A failure returns whatever is cached and NEVER caches the failure. The
+ * alternative is a network blip emptying the picker for twelve hours, and
+ * an empty picker reads as "you have no forms" rather than as "we could not
+ * ask", which sends somebody off to build one they already have.
+ */
+function myvita_forms(bool $fresh = false): array
+{
+    $cached = get_transient('myvita_forms');
+    if (!$fresh && is_array($cached)) {
+        return $cached;
+    }
+    $options = myvita_options();
+    /**
+     * A FAILED FETCH IS REMEMBERED, and it used not to be.
+     *
+     * set_transient was reached only on the success path, so every failure
+     * left the cache unset and the NEXT front end page view tried again. This
+     * function is called by the shortcode and the block, on the visitor's
+     * render - so an unreachable collector, a DNS blackhole or any non-200
+     * put a blocking ten second request in front of every single page view of
+     * the customer's landing page, indefinitely, holding a PHP worker each
+     * time. That is the ordinary route to a 504 on the page their ad traffic
+     * lands on, caused by the very outage this code believed it was
+     * tolerating.
+     *
+     * Backing off keeps whatever was last known good, so placed forms keep
+     * rendering through a short outage rather than disappearing, and retries
+     * once every few minutes instead of once per visitor.
+     */
+    $backoff = static function (array $keep): array {
+        set_transient('myvita_forms', $keep, 5 * MINUTE_IN_SECONDS);
+        return $keep;
+    };
+    $keep = is_array($cached) ? $cached : [];
+    if ($options['account'] === '' || $options['token'] === '') {
+        return $backoff($keep);
+    }
+    $res = wp_remote_get(
+        $options['origin'] . '/wp/forms?a=' . rawurlencode($options['account'])
+            . '&t=' . rawurlencode($options['token']),
+        // Shorter on the front end than in admin: a visitor must never wait
+        // ten seconds for a list the page can render without.
+        ['timeout' => is_admin() ? 10 : 3]
+    );
+    if (is_wp_error($res) || wp_remote_retrieve_response_code($res) !== 200) {
+        return $backoff($keep);
+    }
+    $body = json_decode((string) wp_remote_retrieve_body($res), true);
+    if (empty($body['ok']) || !isset($body['forms']) || !is_array($body['forms'])) {
+        return $backoff($keep);
+    }
+    $out = [];
+    foreach ($body['forms'] as $f) {
+        if (!isset($f['code'])) {
+            continue;
+        }
+        $code = preg_replace('/[^a-z0-9]/', '', strtolower((string) $f['code']));
+        if ($code === '') {
+            continue;
+        }
+        $out[] = [
+            'code' => $code,
+            'name' => sanitize_text_field((string) (isset($f['name']) ? $f['name'] : $code)),
+        ];
+    }
+    set_transient('myvita_forms', $out, 12 * HOUR_IN_SECONDS);
+    return $out;
+}
+
+/**
+ * [myvitalassistant_form code="abc123"]
+ *
+ * Renders the same one line embed the app hands out, so a form placed here
+ * behaves exactly like a form placed anywhere else: same capture, same
+ * attribution, same collector. Nothing about the form lives in WordPress,
+ * which is the point. Editing it in MyVitalAssistant changes it everywhere
+ * it is placed, with nothing to re-paste.
+ *
+ * The code is validated against the account's OWN list rather than trusted
+ * from the attribute. A typo would otherwise render a script tag for a form
+ * that does not exist, which fails silently and leaves a blank space where
+ * somebody thought they had a form.
+ */
+function myvita_form_shortcode($atts): string
+{
+    $atts = shortcode_atts(['code' => ''], is_array($atts) ? $atts : [], 'myvitalassistant_form');
+    $code = preg_replace('/[^a-z0-9]/', '', strtolower((string) $atts['code']));
+    if ($code === '') {
+        return '';
+    }
+    $known = false;
+    foreach (myvita_forms() as $f) {
+        if ($f['code'] === $code) {
+            $known = true;
+            break;
+        }
+    }
+    // An editor sees why nothing rendered; a visitor sees nothing at all,
+    // because a stranger has no use for our diagnostics and every reason
+    // not to learn this site talks to something.
+    if (!$known) {
+        return current_user_can('edit_posts')
+            ? '<!-- MyVitalAssistant: no form with that code on this account -->'
+            : '';
+    }
+    $options = myvita_options();
+    // The SAME url the app's own Get the code dialog hands out. /f/<code> is
+    // the hosted PAGE and renders nothing when used as a script src, which
+    // fails silently and leaves a blank space where somebody thought they
+    // had a form.
+    $src = $options['origin'] . '/form.js?a=' . rawurlencode($options['account'])
+        . '&f=' . rawurlencode($code);
+    return '<script async src="' . esc_url($src) . '"></script>';
+}
+add_shortcode('myvitalassistant_form', 'myvita_form_shortcode');
+
+/**
+ * The forms this account has, and the shortcode for each.
+ *
+ * The block above is the way most people will place a form, so this panel
+ * exists for the cases a block cannot reach: a theme template, a widget, a
+ * page builder that eats blocks. Same shortcode either way.
+ *
+ * Refresh is a link rather than a background poll. The list changes when
+ * somebody builds a form, which is not something worth checking for on a
+ * schedule, and a twelve hour cache with a visible way to skip it is
+ * honest about both.
+ */
+function myvita_forms_panel(): void
+{
+    $options = myvita_options();
+    if ($options['account'] === '') {
+        return;
+    }
+    if (isset($_GET['myvita_refresh_forms'])) {
+        // Capability AND nonce. The nonce proves the request came from our
+        // own screen; only this proves the person is allowed to act. The
+        // menu already requires manage_options, so this is defence in depth
+        // rather than the only gate, which is exactly where wordpress.org
+        // expects to find it.
+        if (!current_user_can('manage_options')) {
+            return;
+        }
+        check_admin_referer('myvita_refresh_forms');
+        myvita_forms(true);
+        echo '<div class="notice notice-success is-dismissible"><p>Form list refreshed.</p></div>';
+    }
+    $forms = myvita_forms();
+    echo '<h2>Your tracking forms</h2>';
+    if ($options['token'] === '') {
+        echo '<p class="description" style="max-width:640px">This site linked before form placement existed. Press <b>Save Changes</b> below with your email still in the field and the list appears, along with a block in the editor.</p>';
+        return;
+    }
+    if (!$forms) {
+        echo '<p class="description" style="max-width:640px">No forms on this account yet. Build one in MyVitalAssistant and it shows up here, in the editor block, and anywhere you paste its shortcode.</p>';
+        return;
+    }
+    echo '<p class="description" style="max-width:640px">Place any of these with the <b>MyVitalAssistant Form</b> block in the editor, or paste its shortcode. The form itself lives in MyVitalAssistant, so editing it there updates every page it is on.</p>';
+    echo '<table class="widefat striped" style="max-width:640px"><thead><tr><th>Form</th><th>Shortcode</th></tr></thead><tbody>';
+    foreach ($forms as $f) {
+        echo '<tr><td>' . esc_html($f['name']) . '</td><td><code>[myvitalassistant_form code="'
+            . esc_html($f['code']) . '"]</code></td></tr>';
+    }
+    echo '</tbody></table>';
+    $url = wp_nonce_url(
+        admin_url('options-general.php?page=myvitalassistant&myvita_refresh_forms=1'),
+        'myvita_refresh_forms'
+    );
+    echo '<p><a href="' . esc_url($url) . '">Refresh this list</a> if you just built one.</p>';
+}
+
+/**
+ * A block that inserts a form, so nobody copies a code between two tabs.
+ *
+ * Registered from PHP with no build step and no JSX, because this plugin is
+ * one file and adding a toolchain to it would cost more than the block is
+ * worth. wp.blocks and wp.element are already on every editor screen.
+ *
+ * The list of forms is passed in from PHP at enqueue time rather than
+ * fetched from the browser: the collector's forms endpoint answers to a
+ * token this site holds and no editor session should ever carry it.
+ *
+ * It renders a shortcode, so a page saved with the block still works if the
+ * block ever goes away, and somebody who prefers typing the shortcode by
+ * hand gets exactly the same thing.
+ */
+function myvita_register_form_block(): void
+{
+    if (!function_exists('register_block_type')) {
+        return;
+    }
+    wp_register_script(
+        'myvita-form-block',
+        plugins_url('block.js', __FILE__),
+        ['wp-blocks', 'wp-element', 'wp-block-editor', 'wp-components'],
+        MYVITA_VERSION,
+        true
+    );
+    // The form list is fetched ONLY in the admin, and this guard is load
+    // bearing rather than tidy. register_block_type has to run on init so
+    // the render callback exists on the front end, and myvita_forms() on a
+    // cold cache is a blocking HTTP request with a ten second timeout. Left
+    // ungated it sat in front of a visitor's page load, once every twelve
+    // hours, for a list only the editor ever reads.
+    if (is_admin()) {
+        wp_localize_script('myvita-form-block', 'myvitaForms', [
+            'forms' => myvita_forms(),
+            'build' => admin_url('options-general.php?page=myvitalassistant'),
+        ]);
+    }
+    register_block_type('myvitalassistant/form', [
+        'editor_script' => 'myvita-form-block',
+        'render_callback' => 'myvita_form_block_render',
+        'attributes' => ['code' => ['type' => 'string', 'default' => '']],
+    ]);
+}
+add_action('init', 'myvita_register_form_block');
+
+/** The block renders through the shortcode, so both paths stay identical. */
+function myvita_form_block_render($attributes): string
+{
+    $code = isset($attributes['code']) ? (string) $attributes['code'] : '';
+    return myvita_form_shortcode(['code' => $code]);
+}
+
 /**
  * Which of the plugin's three jobs are on. ABSENT MEANS ON: every site
  * installed before these toggles existed keeps doing exactly what it was
@@ -374,6 +616,16 @@ function myvita_sanitize($input): array
         'account'   => isset($existing['account']) ? (string) $existing['account'] : '',
         'name'      => isset($existing['name']) ? (string) $existing['name'] : '',
         'linked_at' => isset($existing['linked_at']) ? (string) $existing['linked_at'] : '',
+        // CARRIED, like every other linked value beside it. This is the
+        // sanitize_callback for register_setting, so whatever it returns
+        // REPLACES the whole option - and the token was not in the list, so
+        // every Save Changes wiped it. myvita_forms() refuses without one, so
+        // placed forms stopped resolving and vanished from live pages as soon
+        // as the twelve hour cache expired. A site linked before 1.6.0 could
+        // never mint one either: with an email unchanged and an account
+        // already present the re-link returns early, which is exactly what
+        // the settings screen tells the owner to do.
+        'token'     => isset($existing['token']) ? (string) $existing['token'] : '',
         'ingest'    => isset($input['ingest'])
             ? preg_replace('/[^A-Za-z0-9_\-]/', '', trim((string) $input['ingest']))
             : (isset($existing['ingest']) ? (string) $existing['ingest'] : ''),
@@ -429,6 +681,12 @@ function myvita_sanitize($input): array
     $out['account']   = preg_replace('/[^A-Za-z0-9_]/', '', (string) $body['account']);
     $out['name']      = sanitize_text_field((string) (isset($body['name']) ? $body['name'] : ''));
     $out['linked_at'] = gmdate('c');
+    $out['token']     = preg_replace('/[^A-Za-z0-9]/', '', (string) (isset($body['token']) ? $body['token'] : ''));
+    // A fresh link means a fresh list. Without this, relinking to a
+    // different account would offer the previous account's forms until the
+    // cache expired, and the shortcode would render a form this site has no
+    // business showing.
+    delete_transient('myvita_forms');
     add_settings_error(
         'myvita_tracking',
         'myvita_linked',
@@ -682,6 +940,7 @@ function myvita_settings_page(): void
                     </td>
                 </tr>
             </table>
+            <?php myvita_forms_panel(); ?>
             <h2>What this plugin sends</h2>
             <p class="description" style="max-width:640px">Three separate jobs, each with its own switch. Turning one off stops that data leaving this site immediately and touches nothing else. Everything already sent stays where it landed.</p>
             <input type="hidden" name="myvita_tracking[sync_panel]" value="1" />

@@ -4,7 +4,7 @@ Tags: attribution, analytics, keap, woocommerce, tracking
 Requires at least: 6.3
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 1.5.4
+Stable tag: 1.6.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -36,6 +36,8 @@ What is sent, and when:
 * **Form captures.** When one of the supported form plugins accepts a submission, the plugin sends the submitted email, name, and phone plus the visitor's attribution cookie to the collector, so the lead's contact in your connected CRM receives its attribution.
 * **WooCommerce orders.** Only if you paste the optional order sync key: order number, status, totals, line items, billing name, email, phone and company, coupon and refund details, and WooCommerce's own attribution meta are sent when payment completes, when status changes, and when a refund is recorded.
 * **Account linking.** When you enter your MyVitalAssistant email on the settings page, the plugin sends that email and your site URL once to look up your account.
+* **Your list of tracking forms.** On the settings page and in the block editor, the plugin asks the collector which forms your account has, sending only your account id and the access token the service issued when you linked. Only each form's name and its short code come back. The answer is cached for twelve hours.
+* **Placing a tracking form on a page.** If you place one of your MyVitalAssistant forms with the block or the shortcode, that page loads the form's script from the collector when a visitor views it, and what the visitor types is sent to the collector when they submit. The form itself is stored by the service rather than on this site. Pages with no form placed on them are unaffected.
 * **A daily heartbeat.** Once a day the plugin pings the collector with your account id, your plugin version and your WordPress version, so your MyVitalAssistant dashboard can tell you the install is alive and warn you when something needs attention. On a site running WooCommerce it also sends your WooCommerce version, your store currency, and the name, folder and version number of your active commerce and CRM plugins, so the dashboard can warn you when one of those extensions changes what your order data means. That plugin list is sent only when WooCommerce is present, because that is the only situation the warning applies to. No other plugin list, no post content, no user accounts and no customer records are sent by the heartbeat. It also fetches your own home page from your server once a day to warn you if an old hand pasted tracking tag is still present and double counting.
 
 This data is processed under the MyVitalAssistant [terms of service](https://myvitalassistant.com/terms) and [privacy policy](https://myvitalassistant.com/privacy). You are responsible for disclosing your use of visitor tracking in your own site's privacy policy, and for any visitor consent your jurisdiction requires.
@@ -76,6 +78,16 @@ Deactivating stops everything immediately: no script tag, no proxy, no captures,
 Yes. Order sync is a separate opt in and everything else works without WooCommerce installed.
 
 == Changelog ==
+
+= 1.6.1 =
+* Placed forms no longer disappear from live pages. Saving your settings cleared the account token behind the scenes, so once the twelve hour cache expired the form stopped resolving and visitors saw nothing where it should have been. Re-saving with the same email could not bring it back either, which is what the previous release told you to do. Both are fixed, and an affected site recovers on its next save.
+* A tracking form no longer holds up your page when the service is unreachable. A failed lookup used to retry on every single visit and wait up to ten seconds each time, in front of the page your ad traffic lands on. Failures now back off for a few minutes and the last known good list keeps rendering, so a short outage stays invisible to visitors.
+
+= 1.6.0 =
+* Place a MyVitalAssistant tracking form on any page. A new block in the editor lists the forms on your account, so there is no code to copy between tabs, and a shortcode is there for themes and page builders that cannot take a block.
+* The form stays hosted in MyVitalAssistant. Editing it there updates every page it sits on, with nothing to re-paste here.
+* Settings now lists your forms and their shortcodes, with a link to refresh the list the moment you build a new one.
+* Sites linked before this version need one press of Save Changes, with the same email still in the field, before the list appears.
 
 = 1.5.4 =
 * The daily heartbeat sends its commerce plugin list only on sites actually running WooCommerce. It used to send it everywhere, including sites with no shop at all, where the warning it feeds could never apply. The External services section now describes exactly what the heartbeat carries.
