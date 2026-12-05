@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MyVitalAssistant
  * Description:       Serves MyVitalAssistant's ad-attribution tracking from your own domain, so Safari stops deleting your visitors' attribution after seven days. Captures form submissions from Contact Form 7, WPForms, Gravity Forms, Fluent Forms, Ninja Forms, Formidable, Elementor, and Keap's own Opt-in Forms plugin so attribution reaches your CRM without any field wiring.
- * Version:           1.6.1
+ * Version:           1.6.10
  * Plugin URI:        https://help.myvitalassistant.com/cookie-lifetime
  * Requires at least: 6.3
  * Requires PHP:      7.4
@@ -46,7 +46,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-const MYVITA_VERSION        = '1.6.1';
+const MYVITA_VERSION        = '1.6.10';
 const MYVITA_PREFIX         = '/vt';
 const MYVITA_DEFAULT_ORIGIN = 'https://t.myvitalassistant.com';
 const MYVITA_TIMEOUT        = 5;
@@ -58,9 +58,28 @@ const MYVITA_TIMEOUT        = 5;
  * way out. Everything else in a visitor's jar is somebody else's business.
  */
 const MYVITA_COOKIE         = '_vt';
+/**
+ * The settings page's slug, the one name every link to it is built from.
+ *
+ * Until 1.6.2 the page registered as myvita-tracking while the forms list's
+ * "Refresh this list" link and the editor block's "Set up forms" button were
+ * built by hand as page=myvitalassistant, a page that does not exist, so both
+ * answered "Sorry, you are not allowed to access this page." Found on a
+ * WordPress 7.1.1 install on 2026-10-07. The slug itself is kept, because it
+ * is the address anybody who bookmarked the page already has.
+ */
+const MYVITA_SETTINGS_PAGE  = 'myvita-tracking';
 
-/** Endpoints we are willing to forward. Anything else 404s here. */
-const MYVITA_ROUTES = ['/e', '/c', '/s.js', '/call'];
+/**
+ * Endpoints we are willing to forward. Anything else 404s here.
+ *
+ * /fm.js and /fm since 1.6.3: on an account with Tracking Forms switched on,
+ * the tracking script loads a small reader once per page per visitor per day
+ * that reports the shape of the forms on the page (questions, never answers),
+ * so the account can recreate one. Relayed like the beacon so the browser
+ * never sees a second host.
+ */
+const MYVITA_ROUTES = ['/e', '/c', '/s.js', '/call', '/fm', '/fm.js'];
 
 /**
  * The attribution cookie out of a request jar, and nothing else.
@@ -494,7 +513,7 @@ function myvita_forms_panel(): void
     }
     echo '</tbody></table>';
     $url = wp_nonce_url(
-        admin_url('options-general.php?page=myvitalassistant&myvita_refresh_forms=1'),
+        admin_url('admin.php?page=' . MYVITA_SETTINGS_PAGE . '&myvita_refresh_forms=1'),
         'myvita_refresh_forms'
     );
     echo '<p><a href="' . esc_url($url) . '">Refresh this list</a> if you just built one.</p>';
@@ -536,7 +555,7 @@ function myvita_register_form_block(): void
     if (is_admin()) {
         wp_localize_script('myvita-form-block', 'myvitaForms', [
             'forms' => myvita_forms(),
-            'build' => admin_url('options-general.php?page=myvitalassistant'),
+            'build' => admin_url('admin.php?page=' . MYVITA_SETTINGS_PAGE),
         ]);
     }
     register_block_type('myvitalassistant/form', [
@@ -587,11 +606,585 @@ function myvita_enqueue_tag(): void
 }
 
 /* -------------------------------------------------------------------------
+ * InfusedWoo settings export
+ *
+ * A site moving off InfusedWoo needs its mapping read out of the database:
+ * which Keap product, tags, trial and fee each WooCommerce product carries,
+ * and the plugin's own options. This builds that as ONE file the site admin
+ * downloads. Nothing is sent anywhere: it is created here and handed to the
+ * browser, so there is nothing to disclose as an external call.
+ *
+ * Read only: it changes nothing on the site. Customers and orders are never
+ * included (an order is only COUNTED), and any value whose name says it is a
+ * password, key, token, licence or signature is blanked, as is any long
+ * token-shaped string, before it goes into the file.
+ * ---------------------------------------------------------------------- */
+
+/** True when a setting's NAME says its value is a credential. */
+function myvita_iw_secret_key(string $key): bool
+{
+    return (bool) preg_match(
+        '/(password|passwd|secret|token|api[_\- ]?key|app[_\- ]?key|licen[sc]e|private|signature|auth(?!or)|share[_\- ]?(url|link)|webhook[_\- ]?url|(^|[_\-\s])key($|[_\-\s])|[a-z]key$)/i',
+        $key
+    );
+}
+
+/**
+ * A copy of a value that is safe to hand over: credentials blanked by NAME,
+ * token-shaped strings blanked by SHAPE, query-string secrets blanked inside
+ * addresses, and anything very long cut. Objects become arrays; nothing is
+ * ever unserialised into a class.
+ */
+function myvita_iw_redact($value, string $key = '', int $depth = 0)
+{
+    if ($key !== '' && myvita_iw_secret_key($key)) {
+        return (is_string($value) && $value === '') ? '' : '[redacted]';
+    }
+    if (is_object($value)) {
+        $value = (array) $value;
+    }
+    if (is_array($value)) {
+        if ($depth >= 8) {
+            return '[too deep]';
+        }
+        $out = [];
+        foreach ($value as $k => $v) {
+            $out[$k] = myvita_iw_redact($v, (string) $k, $depth + 1);
+        }
+        return $out;
+    }
+    if (is_string($value)) {
+        if (preg_match('/^[A-Za-z0-9_\-]{32,}$/', $value)) {
+            return '[redacted: long token-like value]';
+        }
+        $value = preg_replace('/([?&](?:key|token|api_?key|secret|password|sig|signature)=)[^&\s"\']+/i', '$1[redacted]', $value);
+        if (strlen($value) > 4000) {
+            $value = substr($value, 0, 4000) . '... [cut at 4000 characters]';
+        }
+        return $value;
+    }
+    return $value;
+}
+
+/** A stored value as data: serialised text is read without creating any object. */
+function myvita_iw_stored($raw)
+{
+    if (is_string($raw) && is_serialized($raw)) {
+        $data = @unserialize($raw, ['allowed_classes' => false]);
+        return $data === false && $raw !== 'b:0;' ? $raw : $data;
+    }
+    return $raw;
+}
+
+/** Whether InfusedWoo is installed and active on this site. */
+function myvita_iw_present(): bool
+{
+    $active = (array) get_option('active_plugins', []);
+    if (is_multisite()) {
+        $active = array_merge($active, array_keys((array) get_site_option('active_sitewide_plugins', [])));
+    }
+    foreach ($active as $file) {
+        if (stripos((string) $file, 'infusedwoo') !== false) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** The whole export as an array. Reads only. */
+function myvita_iw_collect(): array
+{
+    global $wpdb;
+
+    if (!function_exists('get_plugins')) {
+        require_once ABSPATH . 'wp-admin/includes/plugin.php';
+    }
+    $found = [];
+    $names = [];
+    foreach (get_plugins() as $file => $data) {
+        $active = is_plugin_active($file);
+        if ($active) {
+            $names[] = $data['Name'] . ' ' . $data['Version'];
+        }
+        if (stripos($file . $data['Name'], 'infusedwoo') !== false) {
+            $found[] = ['name' => $data['Name'], 'version' => $data['Version'], 'file' => $file, 'active' => $active];
+        }
+    }
+
+    $out = [
+        'about' => [
+            'made_by'     => 'MyVitalAssistant plugin ' . MYVITA_VERSION . ' on ' . home_url(),
+            'made_at'     => gmdate('c'),
+            'note'        => 'Read only. Credentials are blanked by name and by shape; customers and orders are not included. Look it over before you send it.',
+            'wordpress'   => get_bloginfo('version'),
+            'woocommerce' => defined('WC_VERSION') ? WC_VERSION : null,
+            'infusedwoo'  => $found,
+            'active_plugins' => $names,
+        ],
+        'options' => [],
+        'products' => [],
+        'orders' => [],
+        'posts' => [],
+        'tables' => [],
+    ];
+
+    // 1. The plugin's own options, by the prefixes it is known to use.
+    $likes = [];
+    foreach (['infusedwoo', 'iw_', 'infusionsoft', 'woocommerce_infusionsoft', 'wc_infusionsoft'] as $prefix) {
+        $likes[] = $wpdb->esc_like($prefix) . '%';
+    }
+    $where = implode(' OR ', array_fill(0, count($likes), 'option_name LIKE %s'));
+    $rows = $wpdb->get_results($wpdb->prepare("SELECT option_name, option_value FROM {$wpdb->options} WHERE {$where} ORDER BY option_name LIMIT 600", $likes));
+    foreach ((array) $rows as $row) {
+        $out['options'][$row->option_name] = myvita_iw_redact(myvita_iw_stored($row->option_value), $row->option_name);
+    }
+
+    // 2. What each product and variation carries: the Keap product, plan, tags,
+    //    trial, fee and the rest of the product tab, all plain post meta.
+    $meta = $wpdb->get_results($wpdb->prepare(
+        "SELECT pm.post_id, pm.meta_key, pm.meta_value FROM {$wpdb->postmeta} pm
+         INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+         WHERE p.post_type IN ('product','product_variation')
+           AND (pm.meta_key LIKE %s OR pm.meta_key LIKE %s)
+         ORDER BY pm.post_id, pm.meta_key LIMIT 8000",
+        $wpdb->esc_like('infusionsoft_') . '%',
+        $wpdb->esc_like('iw_') . '%'
+    ));
+    $byPost = [];
+    foreach ((array) $meta as $row) {
+        $byPost[(int) $row->post_id][$row->meta_key] = myvita_iw_redact(myvita_iw_stored($row->meta_value), $row->meta_key);
+    }
+    foreach ($byPost as $id => $keys) {
+        $post = get_post($id);
+        $out['products'][] = [
+            'id'     => $id,
+            'type'   => $post ? $post->post_type : null,
+            'parent' => $post ? (int) $post->post_parent : null,
+            'name'   => $post ? $post->post_title : null,
+            'status' => $post ? $post->post_status : null,
+            'sku'    => (string) get_post_meta($id, '_sku', true),
+            'keap'   => $keys,
+        ];
+    }
+
+    // 3. Orders are only COUNTED, never read: how many carry Keap ids already.
+    $out['orders'] = [
+        'with_keap_meta' => (int) $wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(DISTINCT pm.post_id) FROM {$wpdb->postmeta} pm
+             INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+             WHERE p.post_type LIKE %s AND pm.meta_key LIKE %s",
+            $wpdb->esc_like('shop_order') . '%',
+            $wpdb->esc_like('infusionsoft_') . '%'
+        )),
+    ];
+
+    // 4. Records of the plugin's own post types (recipes and the like). Found
+    //    in the posts table itself, because a type InfusedWoo registers only
+    //    on its own admin screens is not in get_post_types() when this runs,
+    //    which is how a store's active recipes were missed from the first export.
+    $types = array_merge(
+        array_values(get_post_types([], 'names')),
+        (array) $wpdb->get_col($wpdb->prepare(
+            "SELECT DISTINCT post_type FROM {$wpdb->posts} WHERE post_type LIKE %s OR post_type LIKE %s OR post_type LIKE %s",
+            '%' . $wpdb->esc_like('recipe') . '%',
+            $wpdb->esc_like('iw') . '%',
+            $wpdb->esc_like('infusedwoo') . '%'
+        ))
+    );
+    foreach (array_values(array_unique($types)) as $type) {
+        if (!preg_match('/^(iw|infusedwoo|infusionsoft)/i', $type) && stripos($type, 'recipe') === false) {
+            continue;
+        }
+        $items = get_posts(['post_type' => $type, 'post_status' => 'any', 'numberposts' => 300, 'suppress_filters' => true]);
+        foreach ($items as $item) {
+            $fields = [];
+            foreach ((array) get_post_meta($item->ID) as $k => $vals) {
+                $fields[$k] = myvita_iw_redact(array_map('myvita_iw_stored', (array) $vals), (string) $k);
+            }
+            $out['posts'][] = [
+                'type'     => $type,
+                'id'       => $item->ID,
+                'title'    => $item->post_title,
+                'status'   => $item->post_status,
+                'modified' => $item->post_modified_gmt,
+                'content'  => myvita_iw_redact(myvita_iw_stored($item->post_content)),
+                'meta'     => $fields,
+            ];
+        }
+    }
+
+    // 5. The plugin's own tables: names, columns and row counts. Rows are not
+    //    read, since a log or queue table holds customers.
+    foreach (['iw', 'infusedwoo'] as $prefix) {
+        $tables = $wpdb->get_col($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($wpdb->prefix . $prefix) . '%'));
+        foreach ((array) $tables as $table) {
+            $quoted = '`' . str_replace('`', '``', $table) . '`';
+            $columns = $wpdb->get_col("SHOW COLUMNS FROM {$quoted}", 0);
+            $out['tables'][$table] = [
+                'rows'    => (int) $wpdb->get_var("SELECT COUNT(*) FROM {$quoted}"),
+                'columns' => (array) $columns,
+            ];
+        }
+    }
+
+    return $out;
+}
+
+add_action('admin_post_myvita_iw_export', function (): void {
+    if (!current_user_can('manage_options')) {
+        wp_die('You need to be an administrator to do this.', '', ['response' => 403]);
+    }
+    check_admin_referer('myvita_iw_export');
+    $json = wp_json_encode(myvita_iw_collect(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    $host = sanitize_file_name((string) wp_parse_url(home_url(), PHP_URL_HOST));
+    nocache_headers();
+    header('Content-Type: application/json; charset=utf-8');
+    header('Content-Disposition: attachment; filename="myvitalassistant-infusedwoo-' . $host . '-' . gmdate('Y-m-d') . '.json"');
+    echo $json; // phpcs:ignore WordPress.Security.EscapeOutput -- a JSON download, not a page
+    exit;
+});
+
+/**
+ * Migration read-outs are for a site MyVitalAssistant support is setting up, never for a
+ * store owner browsing settings. Support turns them on with
+ * define('MYVITA_SUPPORT_TOOLS', true); in wp-config.php.
+ */
+function myvita_support_tools(): bool
+{
+    return defined('MYVITA_SUPPORT_TOOLS') && MYVITA_SUPPORT_TOOLS;
+}
+
+/** The card on the settings page, shown only where InfusedWoo is active. */
+function myvita_iw_card(): void
+{
+    if (!current_user_can('manage_options') || !myvita_iw_present()) {
+        return;
+    }
+    ?>
+    <h2>InfusedWoo settings</h2>
+    <p class="description" style="max-width:640px">
+        Moving off InfusedWoo? This downloads one file with the Keap setup InfusedWoo keeps on your products and in its own settings, so it can be rebuilt without retyping. It is made on this site and handed to your browser: nothing is sent anywhere, nothing is changed, and customers and orders are not in it. Passwords, keys, tokens and licence keys are blanked. Look it over before you send it to anyone.
+    </p>
+    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+        <input type="hidden" name="action" value="myvita_iw_export" />
+        <?php wp_nonce_field('myvita_iw_export'); ?>
+        <?php submit_button('Download InfusedWoo settings', 'secondary', 'submit', false); ?>
+    </form>
+    <?php
+}
+
+/* -------------------------------------------------------------------------
+ * SUMO Payment Plans read-out
+ *
+ * A store moving its deposits and instalments into MyVitalAssistant needs to
+ * know how SUMO really stores a booking: its settings, its own records and how
+ * a deposit order relates to the balance orders. This builds that as ONE file
+ * the site admin downloads, the same way as the InfusedWoo export above:
+ * created here, handed to the browser, nothing sent anywhere and nothing
+ * changed.
+ *
+ * It reads a handful of example bookings and never a customer: no name,
+ * address, phone, email or user id is included, anything that looks like an
+ * email address is blanked, and credentials are blanked by name and shape.
+ * ---------------------------------------------------------------------- */
+
+/** Whether SUMO Payment Plans is installed and active on this site. */
+function myvita_sumo_present(): bool
+{
+    $active = (array) get_option('active_plugins', []);
+    if (is_multisite()) {
+        $active = array_merge($active, array_keys((array) get_site_option('active_sitewide_plugins', [])));
+    }
+    foreach ($active as $file) {
+        if (stripos((string) $file, 'sumo') !== false && stripos((string) $file, 'payment') !== false) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** The same redaction as the InfusedWoo export, plus any email address and any user or customer id. */
+function myvita_sumo_clean($value, string $key = '')
+{
+    if ($key !== '' && preg_match('/(email|e_mail|phone|address|first_?name|last_?name|billing|shipping|user_?id|customer_?id|buyer|ip_?address)/i', $key)) {
+        return '[left out]';
+    }
+    $value = myvita_iw_redact($value, $key);
+    if (is_array($value)) {
+        $out = [];
+        foreach ($value as $k => $v) {
+            $out[$k] = myvita_sumo_clean($v, (string) $k);
+        }
+        return $out;
+    }
+    if (is_string($value)) {
+        $value = preg_replace('/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/', '[email]', $value);
+    }
+    return $value;
+}
+
+/** Everything SUMO keeps under a post's meta, cleaned. */
+function myvita_sumo_meta(int $post_id): array
+{
+    $fields = [];
+    foreach ((array) get_post_meta($post_id) as $k => $vals) {
+        $fields[$k] = myvita_sumo_clean(array_map('myvita_iw_stored', (array) $vals), (string) $k);
+    }
+    return $fields;
+}
+
+/** One order as a booking sample: amounts, lines and SUMO's own fields, never the buyer. */
+function myvita_sumo_order($order): array
+{
+    $lines = [];
+    foreach ($order->get_items() as $item) {
+        $lines[] = [
+            'name'     => $item->get_name(),
+            'sku'      => method_exists($item, 'get_product') && $item->get_product() ? $item->get_product()->get_sku() : '',
+            'quantity' => $item->get_quantity(),
+            'subtotal' => $item->get_subtotal(),
+            'total'    => $item->get_total(),
+        ];
+    }
+    $fees = [];
+    foreach ($order->get_fees() as $fee) {
+        $fees[] = ['name' => $fee->get_name(), 'total' => $fee->get_total()];
+    }
+    $meta = [];
+    foreach ($order->get_meta_data() as $entry) {
+        $data = $entry->get_data();
+        $name = (string) $data['key'];
+        if (stripos($name, 'sumo') !== false || stripos($name, 'payment_plan') !== false) {
+            $meta[$name] = myvita_sumo_clean(myvita_iw_stored($data['value']), $name);
+        }
+    }
+    $created = $order->get_date_created();
+    $paid    = $order->get_date_paid();
+    return [
+        'id'             => $order->get_id(),
+        'parent_id'      => $order->get_parent_id(),
+        'status'         => $order->get_status(),
+        'total'          => $order->get_total(),
+        'currency'       => $order->get_currency(),
+        'created'        => $created ? $created->date('c') : null,
+        'paid'           => $paid ? $paid->date('c') : null,
+        'gateway'        => $order->get_payment_method(),
+        'lines'          => $lines,
+        'fees'           => $fees,
+        'sumo_order_meta' => $meta,
+    ];
+}
+
+/** The whole read-out as an array. Reads only. */
+/**
+ * SUMO's per-product plan settings: for each product and variation that holds
+ * any `_sumo_pp_` post meta, those keys only (deposit rule, balance due date,
+ * plan choice, whatever SUMO stored), cleaned like every other value here. A
+ * product's title is a trip name, not a person. Capped: the count is always
+ * the whole, the rows the first 150 by id. Read only.
+ */
+function myvita_sumo_products(): array
+{
+    global $wpdb;
+
+    $rows = $wpdb->get_results($wpdb->prepare(
+        "SELECT p.ID, p.post_parent, p.post_type, p.post_title, m.meta_key, m.meta_value
+           FROM {$wpdb->posts} p
+           JOIN {$wpdb->postmeta} m ON m.post_id = p.ID
+          WHERE p.post_type IN ('product', 'product_variation')
+            AND p.post_status <> 'trash'
+            AND m.meta_key LIKE %s
+          ORDER BY p.ID ASC
+          LIMIT 6000",
+        $wpdb->esc_like('_sumo_pp_') . '%'
+    ));
+
+    $byId = [];
+    foreach ((array) $rows as $r) {
+        $id = (int) $r->ID;
+        if (!isset($byId[$id])) {
+            $byId[$id] = [
+                'id'     => $id,
+                'parent' => (int) $r->post_parent,
+                'type'   => $r->post_type,
+                'title'  => myvita_sumo_clean($r->post_title),
+                'meta'   => [],
+            ];
+        }
+        $byId[$id]['meta'][$r->meta_key] = myvita_sumo_clean(myvita_iw_stored(maybe_unserialize($r->meta_value)), (string) $r->meta_key);
+    }
+
+    return ['count' => count($byId), 'rows' => array_slice(array_values($byId), 0, 150)];
+}
+
+function myvita_sumo_collect(): array
+{
+    global $wpdb;
+
+    if (!function_exists('get_plugins')) {
+        require_once ABSPATH . 'wp-admin/includes/plugin.php';
+    }
+    $found = [];
+    foreach (get_plugins() as $file => $data) {
+        if (stripos($file . $data['Name'], 'sumo') !== false) {
+            $found[] = ['name' => $data['Name'], 'version' => $data['Version'], 'active' => is_plugin_active($file)];
+        }
+    }
+    $out = [
+        'about' => [
+            'made_by'     => 'MyVitalAssistant plugin ' . MYVITA_VERSION . ' on ' . home_url(),
+            'made_at'     => gmdate('c'),
+            'note'        => 'Read only. A few example bookings, SUMO\'s own settings and records, and each product\'s own plan settings. No customer name, contact detail or user id is included; look it over before you send it.',
+            'woocommerce' => defined('WC_VERSION') ? WC_VERSION : null,
+        ],
+        'plugins'     => $found,
+        'options'     => [],
+        'post_types'  => [],
+        'tables'      => [],
+        'products'    => [],
+        'bookings'    => [],
+    ];
+
+    // 1. SUMO's options, by name. Values are cleaned; long lists are cut.
+    $names = $wpdb->get_col($wpdb->prepare(
+        "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s ORDER BY option_name LIMIT 400",
+        $wpdb->esc_like('sumo') . '%',
+        $wpdb->esc_like('_sumo') . '%'
+    ));
+    foreach ((array) $names as $name) {
+        $out['options'][$name] = myvita_sumo_clean(myvita_iw_stored(get_option($name)), (string) $name);
+    }
+
+    // 2. SUMO's own post types: how many, and three whole examples of each.
+    $types = $wpdb->get_col($wpdb->prepare(
+        "SELECT DISTINCT post_type FROM {$wpdb->posts} WHERE post_type LIKE %s",
+        '%' . $wpdb->esc_like('sumo') . '%'
+    ));
+    foreach ((array) $types as $type) {
+        $count = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = %s", $type));
+        $items = [];
+        foreach (get_posts(['post_type' => $type, 'post_status' => 'any', 'numberposts' => 3, 'orderby' => 'ID', 'order' => 'DESC', 'suppress_filters' => true]) as $item) {
+            $items[] = [
+                'id'       => $item->ID,
+                'status'   => $item->post_status,
+                'parent'   => $item->post_parent,
+                'title'    => myvita_sumo_clean($item->post_title),
+                'modified' => $item->post_modified_gmt,
+                'meta'     => myvita_sumo_meta($item->ID),
+            ];
+        }
+        $out['post_types'][$type] = ['count' => $count, 'examples' => $items];
+    }
+
+    // 3. SUMO's own tables: names, columns, row counts. Rows are not read.
+    $tables = $wpdb->get_col($wpdb->prepare('SHOW TABLES LIKE %s', '%' . $wpdb->esc_like('sumo') . '%'));
+    foreach ((array) $tables as $table) {
+        $quoted = '`' . str_replace('`', '``', $table) . '`';
+        $out['tables'][$table] = [
+            'rows'    => (int) $wpdb->get_var("SELECT COUNT(*) FROM {$quoted}"),
+            'columns' => (array) $wpdb->get_col("SHOW COLUMNS FROM {$quoted}", 0),
+        ];
+    }
+
+    // 3b. Each product's own plan settings (deposit rule, balance due date).
+    $out['products'] = myvita_sumo_products();
+
+    // 4. Example bookings: recent orders SUMO flagged, each with the orders
+    //    that name it as their parent. Up to four that have children, then up
+    //    to two that stand alone.
+    if (function_exists('wc_get_orders')) {
+        $flagged = wc_get_orders([
+            'limit'      => 40,
+            'orderby'    => 'date',
+            'order'      => 'DESC',
+            'meta_query' => [['key' => 'is_sumo_pp_order', 'compare' => 'EXISTS']],
+        ]);
+        $with = [];
+        $alone = [];
+        foreach ((array) $flagged as $order) {
+            $children = wc_get_orders(['parent' => $order->get_id(), 'limit' => 12, 'orderby' => 'date', 'order' => 'ASC']);
+            $row = ['booking' => myvita_sumo_order($order), 'children' => []];
+            foreach ((array) $children as $child) {
+                $row['children'][] = myvita_sumo_order($child);
+            }
+            if ($row['children'] && count($with) < 4) {
+                $with[] = $row;
+            } elseif (!$row['children'] && count($alone) < 2) {
+                $alone[] = $row;
+            }
+        }
+        $out['bookings'] = array_merge($with, $alone);
+    }
+
+    return $out;
+}
+
+add_action('admin_post_myvita_sumo_export', function (): void {
+    if (!current_user_can('manage_options')) {
+        wp_die('You need to be an administrator to do this.', '', ['response' => 403]);
+    }
+    check_admin_referer('myvita_sumo_export');
+    $json = wp_json_encode(myvita_sumo_collect(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    $host = sanitize_file_name((string) wp_parse_url(home_url(), PHP_URL_HOST));
+    nocache_headers();
+    header('Content-Type: application/json; charset=utf-8');
+    header('Content-Disposition: attachment; filename="myvitalassistant-sumo-' . $host . '-' . gmdate('Y-m-d') . '.json"');
+    echo $json; // phpcs:ignore WordPress.Security.EscapeOutput -- a JSON download, not a page
+    exit;
+});
+
+/** The card on the settings page, shown only where SUMO Payment Plans is active. */
+function myvita_sumo_card(): void
+{
+    if (!current_user_can('manage_options') || !myvita_sumo_present()) {
+        return;
+    }
+    ?>
+    <h2>Payment plan details</h2>
+    <p class="description" style="max-width:640px">
+        Planning to take deposits and instalments through MyVitalAssistant instead? This downloads one file showing how your payment plans plugin stores a booking: its settings, its own records and a few example bookings with their deposit and balance orders. It is made on this site and handed to your browser: nothing is sent anywhere and nothing is changed. No customer name, contact detail or user id is included. Look it over before you send it to anyone.
+    </p>
+    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+        <input type="hidden" name="action" value="myvita_sumo_export" />
+        <?php wp_nonce_field('myvita_sumo_export'); ?>
+        <?php submit_button('Download payment plan details', 'secondary', 'submit', false); ?>
+    </form>
+    <?php
+}
+
+/* -------------------------------------------------------------------------
  * Settings
  * ---------------------------------------------------------------------- */
 
 add_action('admin_menu', function (): void {
-    add_options_page('MyVitalAssistant', 'MyVitalAssistant', 'manage_options', 'myvita-tracking', 'myvita_settings_page');
+    // A menu item of its own, wearing the MyVitalAssistant mark. The mark is a
+    // full colour image shipped inside the plugin and drawn as a background of
+    // fixed size (see the style below): WordPress recolours an SVG data URI to
+    // grey, and an <img> icon is resized by themes and other plugins.
+    add_menu_page('MyVitalAssistant', 'MyVitalAssistant', 'manage_options', MYVITA_SETTINGS_PAGE, 'myvita_settings_page', 'none', 59);
+});
+
+add_action('admin_enqueue_scripts', function (): void {
+    wp_register_style('myvita-menu', false, [], MYVITA_VERSION);
+    wp_enqueue_style('myvita-menu');
+    $url = esc_url_raw(plugins_url('assets/menu-icon.png', __FILE__));
+    wp_add_inline_style(
+        'myvita-menu',
+        '#adminmenu .toplevel_page_' . MYVITA_SETTINGS_PAGE . ' div.wp-menu-image{background:url("' . $url . '") no-repeat center center;background-size:20px 20px;}'
+        . '#adminmenu .toplevel_page_' . MYVITA_SETTINGS_PAGE . ' div.wp-menu-image:before{content:"";}'
+    );
+});
+
+
+// A Settings link on the plugin's own row of the Plugins screen, so the page is
+// found where people look for it as well as under Settings.
+add_filter('plugin_action_links_' . plugin_basename(__FILE__), function (array $links): array {
+    if (!current_user_can('manage_options')) {
+        return $links;
+    }
+    $url = admin_url('admin.php?page=' . MYVITA_SETTINGS_PAGE);
+    array_unshift($links, '<a href="' . esc_url($url) . '">' . 'Settings' . '</a>');
+    return $links;
 });
 
 add_action('admin_init', function (): void {
@@ -869,6 +1462,10 @@ register_deactivation_hook(__FILE__, function (): void {
     // no business waking up to send. wp_unschedule_hook clears the hook
     // whatever args each event carries, which clear_scheduled_hook cannot.
     wp_unschedule_hook('myvita_retry_order');
+    wp_unschedule_hook('myvita_resend_check');
+    wp_unschedule_hook('myvita_trips_push');
+    wp_unschedule_hook('myvita_trips_hourly');
+    wp_unschedule_hook('myvita_backfill_tick');
 });
 
 function myvita_settings_page(): void
@@ -882,6 +1479,7 @@ function myvita_settings_page(): void
     ?>
     <div class="wrap">
         <h1>MyVitalAssistant</h1>
+        <?php settings_errors('myvita_tracking'); ?>
         <p>Serves tracking from <code><?php echo esc_html(home_url(MYVITA_PREFIX . '/')); ?></code> instead of a separate subdomain, so Safari keeps your visitors' attribution for 400 days instead of 7.</p>
         <?php if ($ready) : ?>
             <div class="notice notice-success inline"><p>
@@ -969,6 +1567,7 @@ function myvita_settings_page(): void
             </table>
             <?php submit_button(); ?>
         </form>
+        <?php if (myvita_support_tools()) { myvita_iw_card(); myvita_sumo_card(); } ?>
         <?php myvita_render_log(); ?>
     </div>
     <?php
@@ -1105,12 +1704,236 @@ function myvita_order_meta_allowlist(): array
     ];
 }
 
+/**
+ * The checkout meta keys a person mapped on the Worker's settings page, which
+ * are the ONLY extra order meta whose values may leave this site.
+ *
+ * Asked of the collector (`GET /order/field-keys`, same token as an order) and
+ * kept for ten minutes. Nothing is sent when the answer is missing, late or
+ * malformed: a failed lookup means no extra values, never a guess.
+ */
+function myvita_checkout_keys(): array
+{
+    $cached = get_transient('myvita_field_keys');
+    if (is_array($cached)) {
+        return $cached;
+    }
+    $options = myvita_options();
+    if ($options['account'] === '' || $options['ingest'] === '') {
+        return [];
+    }
+    $res = wp_remote_get(
+        $options['origin'] . '/order/field-keys?a=' . rawurlencode($options['account']),
+        [
+            'headers' => ['Authorization' => 'Bearer ' . $options['ingest']],
+            'timeout' => 2,
+        ]
+    );
+    if (is_wp_error($res) || (int) wp_remote_retrieve_response_code($res) !== 200) {
+        return [];
+    }
+    $body = json_decode((string) wp_remote_retrieve_body($res), true);
+    $keys = [];
+    if (is_array($body) && isset($body['resend'])) {
+        myvita_note_resend($body['resend']);
+    }
+    if (is_array($body) && isset($body['keys']) && is_array($body['keys'])) {
+        foreach ($body['keys'] as $k) {
+            if (is_string($k) && preg_match('/^[A-Za-z0-9_\-. ]{1,100}$/', $k)) {
+                $keys[] = $k;
+            }
+        }
+    }
+    set_transient('myvita_field_keys', $keys, 10 * MINUTE_IN_SECONDS);
+    return $keys;
+}
+
+/**
+ * PAST ORDERS, SENT AGAIN WHEN THE ACCOUNT ASKS.
+ *
+ * Orders sent before a checkout field was mapped carried none of its values,
+ * which still sit in this store's database. The collector's answer to the
+ * lookup above can carry `resend`, a moment (set when a mapping is saved with
+ * automatic resend on, or when the owner presses the button there). When it
+ * differs from the one this site last acted on, the history walk below runs
+ * again from the first order. A redelivery overwrites by key, so nothing is
+ * duplicated. The lookup also runs hourly on its own, so a site with no new
+ * orders still notices.
+ */
+const MYVITA_RESEND_SEEN = 'myvita_resend_seen';
+
+function myvita_note_resend($stamp): void
+{
+    if (!is_string($stamp) || !preg_match('/^\d{4}-\d{2}-\d{2}T[0-9:.]{8,14}Z$/', $stamp)) {
+        return;
+    }
+    if (get_option(MYVITA_RESEND_SEEN, '') === $stamp) {
+        return;
+    }
+    update_option(MYVITA_RESEND_SEEN, $stamp, false);
+    $options = myvita_options();
+    if ($options['account'] === '' || $options['ingest'] === '' || !myvita_sync_enabled('sync_orders') || !function_exists('wc_get_orders')) {
+        return;
+    }
+    update_option(MYVITA_BACKFILL_OPTION, ['started' => time(), 'offset' => 0, 'sent' => 0, 'done' => 0], false);
+    if (!wp_next_scheduled('myvita_backfill_tick')) {
+        wp_schedule_single_event(time() + 30, 'myvita_backfill_tick');
+    }
+}
+
+function myvita_resend_check(): void
+{
+    delete_transient('myvita_field_keys');
+    myvita_checkout_keys();
+}
+add_action('myvita_resend_check', 'myvita_resend_check');
+add_action('init', function (): void {
+    if (!wp_next_scheduled('myvita_resend_check')) {
+        wp_schedule_event(time() + 600, 'hourly', 'myvita_resend_check');
+    }
+});
+
+/**
+ * THE TRIPS THIS STORE HAS ON SALE, TOLD TO THE ACCOUNT.
+ *
+ * A form on the MyVitalAssistant side can ask "which trip are you interested
+ * in" and offer the products that are for sale right now. For that the
+ * account needs the store's product categories and its published products:
+ * each product's title, its stock status and the ids of its categories. No
+ * price, no description, no customer, nothing about an order. Only with the
+ * order sync key, like the checkout field names. Sent when a product or a
+ * category is added, changed, unpublished or removed (coalesced into one send
+ * a minute later) and once an hour as a backstop; an unchanged list is not
+ * sent again for a day. A failed send is simply tried at the next change or
+ * the next hour.
+ */
+const MYVITA_TRIPS_HASH = 'myvita_trips_hash';
+
+function myvita_trips_payload(): array
+{
+    $categories = [];
+    $terms = get_terms(['taxonomy' => 'product_cat', 'hide_empty' => false, 'number' => 300]);
+    if (is_array($terms)) {
+        foreach ($terms as $term) {
+            $categories[] = [
+                'id'     => (int) $term->term_id,
+                'name'   => (string) $term->name,
+                'parent' => (int) $term->parent,
+                'count'  => (int) $term->count,
+            ];
+        }
+    }
+    $trips = [];
+    $ids = get_posts([
+        'post_type'        => 'product',
+        'post_status'      => 'publish',
+        'numberposts'      => 500,
+        'fields'           => 'ids',
+        'orderby'          => 'title',
+        'order'            => 'ASC',
+        'suppress_filters' => true,
+    ]);
+    foreach ((array) $ids as $id) {
+        $product = wc_get_product($id);
+        if (!$product || $product->get_catalog_visibility() === 'hidden') {
+            continue;
+        }
+        $trips[] = [
+            'id'    => (int) $id,
+            'title' => wp_strip_all_tags((string) $product->get_name()),
+            'stock' => (string) $product->get_stock_status(),
+            'cats'  => array_map('intval', (array) $product->get_category_ids()),
+        ];
+    }
+    return ['categories' => $categories, 'trips' => $trips];
+}
+
+function myvita_push_trips(): void
+{
+    $options = myvita_options();
+    if ($options['account'] === '' || $options['ingest'] === '' || !function_exists('wc_get_product')) {
+        return;
+    }
+    $body = wp_json_encode(myvita_trips_payload());
+    if (!is_string($body)) {
+        return;
+    }
+    $hash = md5($body);
+    $last = get_option(MYVITA_TRIPS_HASH, []);
+    if (is_array($last) && ($last['hash'] ?? '') === $hash && (int) ($last['at'] ?? 0) > time() - DAY_IN_SECONDS) {
+        return;
+    }
+    $res = wp_remote_post(
+        $options['origin'] . '/order/trips?a=' . rawurlencode($options['account']),
+        [
+            'headers' => ['Authorization' => 'Bearer ' . $options['ingest'], 'Content-Type' => 'application/json'],
+            'body'    => $body,
+            'timeout' => 8,
+        ]
+    );
+    if (!is_wp_error($res) && (int) wp_remote_retrieve_response_code($res) === 200) {
+        update_option(MYVITA_TRIPS_HASH, ['hash' => $hash, 'at' => time()], false);
+    }
+}
+add_action('myvita_trips_push', 'myvita_push_trips');
+
+/** One send a minute after the last change, however many changes there were. */
+function myvita_queue_trips_push(): void
+{
+    if (!wp_next_scheduled('myvita_trips_push')) {
+        wp_schedule_single_event(time() + 60, 'myvita_trips_push');
+    }
+}
+add_action('woocommerce_update_product', 'myvita_queue_trips_push');
+add_action('woocommerce_new_product', 'myvita_queue_trips_push');
+add_action('woocommerce_product_set_stock_status', 'myvita_queue_trips_push');
+add_action('woocommerce_delete_product', 'myvita_queue_trips_push');
+add_action('woocommerce_trash_product', 'myvita_queue_trips_push');
+add_action('woocommerce_untrash_product', 'myvita_queue_trips_push');
+add_action('created_product_cat', 'myvita_queue_trips_push');
+add_action('edited_product_cat', 'myvita_queue_trips_push');
+add_action('delete_product_cat', 'myvita_queue_trips_push');
+add_action('transition_post_status', function ($new, $old, $post): void {
+    if ($new !== $old && is_object($post) && $post->post_type === 'product') {
+        myvita_queue_trips_push();
+    }
+}, 10, 3);
+add_action('myvita_trips_hourly', 'myvita_push_trips');
+add_action('init', function (): void {
+    if (!wp_next_scheduled('myvita_trips_hourly')) {
+        wp_schedule_event(time() + 900, 'hourly', 'myvita_trips_hourly');
+    }
+});
+
+/**
+ * The NAMES of the meta on an order (never the values), so the settings page
+ * can list them instead of asking for each to be typed. Internal and
+ * attribution keys are left out; at most 150 are sent.
+ */
+function myvita_order_meta_names(\WC_Order $order): array
+{
+    $names = [];
+    foreach ($order->get_meta_data() as $m) {
+        $k = (string) $m->key;
+        if ($k === '' || strpos($k, '_wc_order_attribution_') === 0 || strpos($k, '_edit_') === 0) {
+            continue;
+        }
+        if (preg_match('/^[A-Za-z0-9_\-. ]{1,100}$/', $k)) {
+            $names[$k] = true;
+        }
+        if (count($names) >= 150) {
+            break;
+        }
+    }
+    return array_keys($names);
+}
+
 function myvita_order_payload(\WC_Order $order): array
 {
     $lines = [];
     foreach ($order->get_items() as $item_id => $item) {
         $product = method_exists($item, 'get_product') ? $item->get_product() : null;
-        $lines[] = [
+        $line = [
             'id'           => (int) $item_id,
             'name'         => (string) $item->get_name(),
             'sku'          => $product && method_exists($product, 'get_sku') ? (string) $product->get_sku() : '',
@@ -1118,6 +1941,13 @@ function myvita_order_payload(\WC_Order $order): array
             'subtotal'     => (string) $item->get_subtotal(),
             'subtotal_tax' => (string) $item->get_subtotal_tax(),
         ];
+        // The CRM product and tags chosen on the product's MyVitalAssistant
+        // tab (or InfusedWoo's, which are read and never written).
+        $crm = myvita_line_crm($product);
+        if ($crm !== null) {
+            $line['crm'] = $crm;
+        }
+        $lines[] = $line;
     }
 
     $shipping = [];
@@ -1158,7 +1988,9 @@ function myvita_order_payload(\WC_Order $order): array
     }
 
     $meta = [];
-    foreach (myvita_order_meta_allowlist() as $key) {
+    // The allowlist plus the keys a person mapped on the settings page. Nothing
+    // else crosses the wire: a passport number stays here unless mapped.
+    foreach (array_values(array_unique(array_merge(myvita_order_meta_allowlist(), myvita_checkout_keys()))) as $key) {
         $value = $order->get_meta($key, true);
         if ($value !== '' && $value !== null && !is_array($value)) {
             $meta[] = ['key' => $key, 'value' => (string) $value];
@@ -1189,6 +2021,7 @@ function myvita_order_payload(\WC_Order $order): array
             'last_name'  => (string) $order->get_billing_last_name(),
             'company'    => (string) $order->get_billing_company(),
         ],
+        'meta_keys'     => myvita_order_meta_names($order),
         'line_items'    => $lines,
         'shipping_lines' => $shipping,
         'fee_lines'     => $fees,
@@ -1197,6 +2030,412 @@ function myvita_order_payload(\WC_Order $order): array
         'meta_data'     => $meta,
     ];
 }
+
+/* -------------------------------------------------------------------------
+ * The MyVitalAssistant tab on a WooCommerce product and variation
+ *
+ * Which CRM product (or subscription plan) a sale of this product is, and
+ * which tags the buyer gets once it is paid. The same two choices InfusedWoo's
+ * own product tab holds, read from MyVitalAssistant's list of the CRM's
+ * products, plans and tags rather than from the CRM itself, so this site never
+ * holds a CRM credential.
+ *
+ * Order of use, the order InfusedWoo itself uses: a choice made here first,
+ * then the fields InfusedWoo saved on the same product, then the SKU. A
+ * variation's own choice wins over its product's for the CRM product, and the
+ * tags are the product's plus the variation's.
+ * ---------------------------------------------------------------------- */
+
+const MYVITA_META_TYPE    = '_myvita_crm_type';
+const MYVITA_META_PRODUCT = '_myvita_crm_product';
+const MYVITA_META_PLAN    = '_myvita_crm_plan';
+const MYVITA_META_TAGS    = '_myvita_crm_tags';
+
+/** Digits only: a CRM id is a number, and anything else is not one. */
+function myvita_crm_id($value): string
+{
+    if (!is_scalar($value)) {
+        return '';
+    }
+    $text = trim((string) $value);
+    return preg_match('/^[0-9]{1,12}$/', $text) === 1 ? $text : '';
+}
+
+/** A list of CRM ids, digits only, no blanks, no repeats, at most twenty. */
+function myvita_crm_ids($value): array
+{
+    if (is_string($value) && $value !== '') {
+        $value = [$value];
+    }
+    if (!is_array($value)) {
+        return [];
+    }
+    $out = [];
+    foreach ($value as $one) {
+        $id = myvita_crm_id($one);
+        if ($id !== '' && !in_array($id, $out, true)) {
+            $out[] = $id;
+        }
+    }
+    return array_slice($out, 0, 20);
+}
+
+/**
+ * Whether the tab is offered: WooCommerce is here and this site is linked to an
+ * account. The order sync key is NOT required: choices are saved on the site
+ * and nothing leaves it until orders are switched on, and without the key the
+ * pickers simply cannot look up names.
+ */
+function myvita_crm_tab_enabled(): bool
+{
+    if (!class_exists('WooCommerce') || !current_user_can('edit_products')) {
+        return false;
+    }
+    $options = myvita_options();
+    return $options['account'] !== '';
+}
+
+/** What this plugin saved on a product or variation. */
+function myvita_crm_saved(int $post_id): array
+{
+    return [
+        'type'    => get_post_meta($post_id, MYVITA_META_TYPE, true) === 'subscription' ? 'subscription' : 'product',
+        'product' => myvita_crm_id(get_post_meta($post_id, MYVITA_META_PRODUCT, true)),
+        'plan'    => myvita_crm_id(get_post_meta($post_id, MYVITA_META_PLAN, true)),
+        'tags'    => myvita_crm_ids(get_post_meta($post_id, MYVITA_META_TAGS, true)),
+    ];
+}
+
+/** What InfusedWoo saved on the same product, read and never written. */
+function myvita_crm_infusedwoo(int $post_id): array
+{
+    $type = get_post_meta($post_id, 'infusionsoft_type', true);
+    return [
+        'type'    => $type === 'Subscription' ? 'subscription' : 'product',
+        'product' => myvita_crm_id(get_post_meta($post_id, 'infusionsoft_product', true)),
+        'plan'    => myvita_crm_id(get_post_meta($post_id, 'infusionsoft_sub', true)),
+        'tags'    => myvita_crm_ids(get_post_meta($post_id, 'infusionsoft_tag', true)),
+    ];
+}
+
+/**
+ * The choice for one product or variation: ours when it has anything, else
+ * InfusedWoo's, and where each came from.
+ */
+function myvita_crm_choice(int $post_id): array
+{
+    $mine = myvita_crm_saved($post_id);
+    if ($mine['product'] !== '' || $mine['plan'] !== '' || $mine['tags']) {
+        return $mine + ['from' => 'mva'];
+    }
+    $theirs = myvita_crm_infusedwoo($post_id);
+    if ($theirs['product'] !== '' || $theirs['plan'] !== '' || $theirs['tags']) {
+        return $theirs + ['from' => 'infusedwoo'];
+    }
+    return $mine + ['from' => ''];
+}
+
+/**
+ * What an order line tells the collector about its CRM product, or null when
+ * nothing was chosen anywhere and the SKU has to do.
+ */
+function myvita_line_crm($product): ?array
+{
+    if (!is_object($product) || !method_exists($product, 'get_id')) {
+        return null;
+    }
+    $own    = myvita_crm_choice((int) $product->get_id());
+    $parent = method_exists($product, 'get_parent_id') ? (int) $product->get_parent_id() : 0;
+    $up     = $parent > 0 ? myvita_crm_choice($parent) : ['type' => 'product', 'product' => '', 'plan' => '', 'tags' => [], 'from' => ''];
+
+    $product_id = $own['product'] !== '' ? $own['product'] : $up['product'];
+    $plan_id    = $own['plan'] !== '' ? $own['plan'] : $up['plan'];
+    $tags       = myvita_crm_ids(array_merge($up['tags'], $own['tags']));
+    $from       = $own['from'] !== '' ? $own['from'] : $up['from'];
+    if ($product_id === '' && $plan_id === '' && !$tags) {
+        return null;
+    }
+    $out = [];
+    if ($product_id !== '') {
+        $out['product_id'] = $product_id;
+    }
+    if ($plan_id !== '') {
+        $out['plan_id'] = $plan_id;
+    }
+    if ($tags) {
+        $out['tag_ids'] = $tags;
+    }
+    if ($from !== '') {
+        $out['from'] = $from;
+    }
+    return $out;
+}
+
+/**
+ * Ask the collector for a page of the account's CRM products, plans or tags.
+ * Read only, and only the account id and the access token this site was given
+ * when it linked leave the site.
+ */
+function myvita_catalogue_fetch(array $query): array
+{
+    $options = myvita_options();
+    if ($options['account'] === '' || $options['token'] === '') {
+        return ['ok' => false];
+    }
+    $args = ['a' => $options['account'], 't' => $options['token']] + $query;
+    $res  = wp_remote_get(
+        $options['origin'] . '/wp/catalogue?' . http_build_query($args, '', '&'),
+        ['timeout' => 8]
+    );
+    if (is_wp_error($res) || wp_remote_retrieve_response_code($res) !== 200) {
+        return ['ok' => false];
+    }
+    $body = json_decode((string) wp_remote_retrieve_body($res), true);
+    return is_array($body) && !empty($body['ok']) ? $body : ['ok' => false];
+}
+
+/** The picker's data, shaped for selectWoo. */
+add_action('wp_ajax_myvita_catalogue', function (): void {
+    if (!current_user_can('edit_products')) {
+        wp_send_json_error(null, 403);
+    }
+    check_ajax_referer('myvita_catalogue', 'nonce');
+    $kind = isset($_GET['kind']) ? sanitize_key(wp_unslash($_GET['kind'])) : 'product';
+    $kind = in_array($kind, ['product', 'plan', 'tag'], true) ? $kind : 'product';
+    $query = ['kind' => $kind];
+    if (isset($_GET['q'])) {
+        $query['q'] = sanitize_text_field(wp_unslash($_GET['q']));
+    }
+    if (isset($_GET['page'])) {
+        $query['page'] = max(1, (int) $_GET['page']);
+    }
+    if (isset($_GET['ids'])) {
+        $query['ids'] = implode(',', myvita_crm_ids(explode(',', sanitize_text_field(wp_unslash($_GET['ids'])))));
+    }
+    if (isset($_GET['product'])) {
+        $query['product'] = myvita_crm_id(wp_unslash($_GET['product']));
+    }
+    $body = myvita_catalogue_fetch($query);
+    if (empty($body['ok'])) {
+        wp_send_json(['results' => [], 'pagination' => ['more' => false], 'crm' => '']);
+    }
+    $names = ['keap' => 'Keap', 'ghl' => 'HighLevel'];
+    $crm   = isset($body['crm'], $names[$body['crm']]) ? $names[$body['crm']] : '';
+    wp_send_json([
+        'results'    => isset($body['results']) && is_array($body['results']) ? $body['results'] : [],
+        'pagination' => ['more' => !empty($body['more'])],
+        'crm'        => $crm,
+    ]);
+});
+
+add_filter('woocommerce_product_data_tabs', function (array $tabs): array {
+    if (!myvita_crm_tab_enabled()) {
+        return $tabs;
+    }
+    $tabs['myvita_crm'] = [
+        'label'    => 'MyVitalAssistant',
+        'target'   => 'myvita_crm_data',
+        'class'    => ['show_if_simple', 'show_if_variable'],
+        'priority' => 85,
+    ];
+    return $tabs;
+});
+
+/**
+ * The pickers, the same for a product and for a variation. The saved choice is
+ * drawn as bare ids, and a script fills in their names once the page is up,
+ * so opening a product never waits on the collector.
+ */
+function myvita_crm_fields(array $choice, string $prefix, bool $variation): void
+{
+    $type = $choice['type'];
+    ?>
+    <div class="myvita-crm" data-variation="<?php echo $variation ? '1' : '0'; ?>">
+        <?php if (!$variation) : ?>
+            <p class="form-field">
+                <label for="<?php echo esc_attr($prefix); ?>_type">Product or subscription?</label>
+                <select id="<?php echo esc_attr($prefix); ?>_type" name="<?php echo esc_attr($prefix); ?>_type" class="myvita-type">
+                    <option value="product"<?php selected($type, 'product'); ?>>Product</option>
+                    <option value="subscription"<?php selected($type, 'subscription'); ?>>Subscription</option>
+                </select>
+            </p>
+        <?php endif; ?>
+        <p class="form-field">
+            <label for="<?php echo esc_attr($prefix); ?>_product">Product being sold</label>
+            <select id="<?php echo esc_attr($prefix); ?>_product" name="<?php echo esc_attr($prefix); ?>_product" class="myvita-pick" data-kind="product" data-placeholder="Leave empty to match by SKU" style="width:50%">
+                <?php if ($choice['product'] !== '') : ?>
+                    <option value="<?php echo esc_attr($choice['product']); ?>" selected="selected">#<?php echo esc_html($choice['product']); ?></option>
+                <?php endif; ?>
+            </select>
+        </p>
+        <?php if (!$variation) : ?>
+            <p class="form-field myvita-plan-row"<?php echo $type === 'subscription' ? '' : ' style="display:none"'; ?>>
+                <label for="<?php echo esc_attr($prefix); ?>_plan">Subscription plan</label>
+                <select id="<?php echo esc_attr($prefix); ?>_plan" name="<?php echo esc_attr($prefix); ?>_plan" class="myvita-pick" data-kind="plan" data-placeholder="Choose the product first, then its plan" style="width:50%">
+                    <?php if ($choice['plan'] !== '') : ?>
+                        <option value="<?php echo esc_attr($choice['plan']); ?>" selected="selected">#<?php echo esc_html($choice['plan']); ?></option>
+                    <?php endif; ?>
+                </select>
+            </p>
+        <?php endif; ?>
+        <p class="form-field">
+            <label for="<?php echo esc_attr($prefix); ?>_tags">Tags to apply upon successful purchase</label>
+            <select id="<?php echo esc_attr($prefix); ?>_tags" name="<?php echo esc_attr($prefix); ?>_tags[]" class="myvita-pick" data-kind="tag" multiple="multiple" data-placeholder="Search tags" style="width:50%">
+                <?php foreach ($choice['tags'] as $tag_id) : ?>
+                    <option value="<?php echo esc_attr($tag_id); ?>" selected="selected">#<?php echo esc_html($tag_id); ?></option>
+                <?php endforeach; ?>
+            </select>
+        </p>
+    </div>
+    <?php
+}
+
+add_action('woocommerce_product_data_panels', function (): void {
+    global $post;
+    if (!myvita_crm_tab_enabled() || !$post) {
+        return;
+    }
+    $choice = myvita_crm_choice((int) $post->ID);
+    ?>
+    <div id="myvita_crm_data" class="panel woocommerce_options_panel">
+        <div class="options_group">
+            <h4 style="padding:0 12px"><span class="myvita-crm-name">Your CRM</span></h4>
+            <p class="description" style="padding:0 12px">Which product in your CRM this sells, and the tags a buyer gets once they have paid. With no product chosen here, the SKU is used.</p>
+            <?php if ($choice['from'] === 'infusedwoo') : ?>
+                <p style="padding:0 12px"><strong>These are filled in from InfusedWoo.</strong> Saving this product keeps them here.</p>
+            <?php endif; ?>
+            <?php wp_nonce_field('myvita_crm_save', 'myvita_crm_nonce'); ?>
+            <?php myvita_crm_fields($choice, 'myvita_crm', false); ?>
+        </div>
+    </div>
+    <?php
+});
+
+add_action('woocommerce_process_product_meta', function ($post_id): void {
+    $post_id = (int) $post_id;
+    if (!isset($_POST['myvita_crm_nonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['myvita_crm_nonce'])), 'myvita_crm_save')) {
+        return;
+    }
+    if (!current_user_can('edit_post', $post_id)) {
+        return;
+    }
+    $type = isset($_POST['myvita_crm_type']) && sanitize_key(wp_unslash($_POST['myvita_crm_type'])) === 'subscription' ? 'subscription' : 'product';
+    update_post_meta($post_id, MYVITA_META_TYPE, $type);
+    update_post_meta($post_id, MYVITA_META_PRODUCT, isset($_POST['myvita_crm_product']) ? myvita_crm_id(wp_unslash($_POST['myvita_crm_product'])) : '');
+    update_post_meta($post_id, MYVITA_META_PLAN, $type === 'subscription' && isset($_POST['myvita_crm_plan']) ? myvita_crm_id(wp_unslash($_POST['myvita_crm_plan'])) : '');
+    // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- every value is reduced to digits by myvita_crm_ids
+    $tags = isset($_POST['myvita_crm_tags']) ? myvita_crm_ids(wp_unslash($_POST['myvita_crm_tags'])) : [];
+    update_post_meta($post_id, MYVITA_META_TAGS, $tags);
+});
+
+/** A variation's own choices: its CRM product and any extra tags. */
+add_action('woocommerce_product_after_variable_attributes', function ($loop, $variation_data, $variation): void {
+    if (!myvita_crm_tab_enabled() || !is_object($variation)) {
+        return;
+    }
+    $choice = myvita_crm_choice((int) $variation->ID);
+    ?>
+    <div class="myvita-crm-variation">
+        <p><strong>MyVitalAssistant</strong><?php echo $choice['from'] === 'infusedwoo' ? ' (filled in from InfusedWoo; saving keeps it here)' : ''; ?></p>
+        <?php wp_nonce_field('myvita_crm_var_save', 'myvita_crm_var_nonce[' . (int) $loop . ']'); ?>
+        <?php myvita_crm_fields($choice, 'myvita_crm_var_' . (int) $loop, true); ?>
+    </div>
+    <?php
+}, 20, 3);
+
+add_action('woocommerce_save_product_variation', function ($variation_id, $i): void {
+    $variation_id = (int) $variation_id;
+    $i            = (int) $i;
+    $nonce        = isset($_POST['myvita_crm_var_nonce'][$i]) ? sanitize_text_field(wp_unslash($_POST['myvita_crm_var_nonce'][$i])) : '';
+    if ($nonce === '' || !wp_verify_nonce($nonce, 'myvita_crm_var_save')) {
+        return;
+    }
+    if (!current_user_can('edit_post', $variation_id)) {
+        return;
+    }
+    $key = 'myvita_crm_var_' . $i;
+    update_post_meta($variation_id, MYVITA_META_PRODUCT, isset($_POST[$key . '_product']) ? myvita_crm_id(wp_unslash($_POST[$key . '_product'])) : '');
+    // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- every value is reduced to digits by myvita_crm_ids
+    update_post_meta($variation_id, MYVITA_META_TAGS, isset($_POST[$key . '_tags']) ? myvita_crm_ids(wp_unslash($_POST[$key . '_tags'])) : []);
+}, 10, 2);
+
+/** The pickers' script, only on the product editor. */
+add_action('admin_enqueue_scripts', function ($hook): void {
+    if (!in_array($hook, ['post.php', 'post-new.php'], true) || !myvita_crm_tab_enabled()) {
+        return;
+    }
+    $screen = function_exists('get_current_screen') ? get_current_screen() : null;
+    if (!$screen || $screen->post_type !== 'product') {
+        return;
+    }
+    wp_enqueue_script('selectWoo');
+    $cfg = wp_json_encode([
+        'url'   => admin_url('admin-ajax.php'),
+        'nonce' => wp_create_nonce('myvita_catalogue'),
+    ]);
+    $js = <<<'JS'
+(function ($) {
+    var cfg = __CFG__;
+    function productOf($el) {
+        return $el.closest('.myvita-crm').find('select[data-kind="product"]').val() || '';
+    }
+    function showCrm(name) {
+        if (name) { $('.myvita-crm-name').text(name); }
+    }
+    function nameThem($el) {
+        var ids = $el.val();
+        if (!ids || !ids.length) { return; }
+        ids = $.isArray(ids) ? ids : [ids];
+        $.getJSON(cfg.url, {
+            action: 'myvita_catalogue', nonce: cfg.nonce, kind: $el.data('kind'),
+            ids: ids.join(','), product: productOf($el)
+        }, function (d) {
+            showCrm(d && d.crm);
+            $.each((d && d.results) || [], function (_, row) {
+                $el.find('option').filter(function () { return this.value === String(row.id); }).text(row.text);
+            });
+            $el.trigger('change.select2');
+        });
+    }
+    function start(scope) {
+        $(scope).find('select.myvita-pick').each(function () {
+            var $el = $(this);
+            if ($el.data('myvitaStarted')) { return; }
+            $el.data('myvitaStarted', 1);
+            $el.selectWoo({
+                allowClear: true,
+                width: '50%',
+                placeholder: $el.data('placeholder') || '',
+                tags: true,
+                createTag: function (p) {
+                    var t = $.trim(p.term);
+                    return /^[0-9]{1,12}$/.test(t) ? { id: t, text: t + ' (id)' } : null;
+                },
+                ajax: {
+                    url: cfg.url, dataType: 'json', delay: 250,
+                    data: function (p) {
+                        return { action: 'myvita_catalogue', nonce: cfg.nonce, kind: $el.data('kind'), q: p.term || '', page: p.page || 1, product: productOf($el) };
+                    },
+                    processResults: function (d) {
+                        showCrm(d && d.crm);
+                        return { results: (d && d.results) || [], pagination: { more: !!(d && d.pagination && d.pagination.more) } };
+                    }
+                }
+            });
+            nameThem($el);
+        });
+    }
+    $(function () {
+        start(document);
+        $('#woocommerce-product-data').on('change', '.myvita-type', function () {
+            $('.myvita-plan-row').toggle($(this).val() === 'subscription');
+        });
+    });
+    $(document.body).on('woocommerce_variations_loaded', function () { start(document); });
+})(jQuery);
+JS;
+    wp_add_inline_script('selectWoo', str_replace('__CFG__', (string) $cfg, $js));
+});
 
 /**
  * Send one order.
@@ -1707,10 +2946,10 @@ function myvita_render_log(): void
 {
     $log = get_option(MYVITA_LOG_OPTION, []);
     if (!is_array($log) || $log === []) {
-        echo '<h2>Form capture activity</h2><p>No captures yet. Submit any form on the site and it appears here.</p>';
+        echo '<details style="margin-top:1.5em"><summary><strong>Troubleshooting: form capture activity</strong></summary><p>No captures yet. Submit any form on the site and it appears here.</p></details>';
         return;
     }
-    echo '<h2>Form capture activity</h2>';
+    echo '<details style="margin-top:1.5em"><summary><strong>Troubleshooting: form capture activity</strong></summary>';
     echo '<p>The last ' . (int) count($log) . ' form submissions this plugin captured and sent along with their attribution. Newest first.</p>';
     echo '<table class="widefat striped" style="max-width:760px"><thead><tr>';
     echo '<th>When</th><th>Email</th><th>Form</th><th>Attribution</th>';
@@ -1731,5 +2970,5 @@ function myvita_render_log(): void
             esc_html($attr)
         );
     }
-    echo '</tbody></table>';
+    echo '</tbody></table></details>';
 }

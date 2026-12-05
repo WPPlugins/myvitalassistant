@@ -2,9 +2,9 @@
 Contributors: vitalconsulting
 Tags: attribution, analytics, keap, woocommerce, tracking
 Requires at least: 6.3
-Tested up to: 7.0
+Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.6.1
+Stable tag: 1.6.10
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -33,11 +33,17 @@ The plugin contacts no external service at all until you connect your account on
 What is sent, and when:
 
 * **Visitor tracking beacons.** When a page loads, the tracking script sends the page URL, referrer, any ad click ids and UTM parameters on the URL, and an anonymous visitor id, through your own /vt/ path to the collector. This runs on every public page view once the plugin is connected.
+* **The shape of your page's forms.** Only if Tracking Forms is switched on in your MyVitalAssistant account: once per page per visitor per day, a few seconds after the page loads, the tracking script reads the forms on the page and sends their shape through your own /vt/ path to the collector: each question's label, type, name, placeholder and whether it is required, a dropdown's choices, the button's words, the heading above the form, and the page's address without its query string. Never what a visitor typed, never a hidden field and never a password box. It lets you recreate a form from your site in MyVitalAssistant.
 * **Form captures.** When one of the supported form plugins accepts a submission, the plugin sends the submitted email, name, and phone plus the visitor's attribution cookie to the collector, so the lead's contact in your connected CRM receives its attribution.
-* **WooCommerce orders.** Only if you paste the optional order sync key: order number, status, totals, line items, billing name, email, phone and company, coupon and refund details, and WooCommerce's own attribution meta are sent when payment completes, when status changes, and when a refund is recorded.
+* **WooCommerce orders.** Only if you paste the optional order sync key: order number, status, totals, line items (with the CRM product and tags you chose on each product, if any), billing name, email, phone and company, coupon and refund details, and WooCommerce's own attribution meta, plus ONLY the checkout fields you chose in your MyVitalAssistant account, are sent when payment completes, when status changes, and when a refund is recorded.
+* **Checkout field names.** Only with the order sync key: with each order, the names (never the values) of the order meta keys on that order, so your MyVitalAssistant account can list them for you to choose from, and, before an order is sent, a request (to /order/field-keys on your collector) asking your account which checkout fields you chose.
+* **Your trips for sale.** Only with the order sync key: your store's product categories and its published products (each product's title, its stock status and the ids of its categories, never a price, a description or anything about a customer or an order), so a form in your MyVitalAssistant account can offer the trips you have on sale. Sent when you add, change or remove a product or category, and once an hour; an unchanged list is not sent again for a day.
 * **Account linking.** When you enter your MyVitalAssistant email on the settings page, the plugin sends that email and your site URL once to look up your account.
+* **Your CRM's products, plans and tags.** When you edit a WooCommerce product, the MyVitalAssistant tab asks the collector for the products, subscription plans and tags in your connected CRM (the catalogue), sending only your account id and the access token the service issued when you linked, and the words you typed to search. Only names and ids come back. Nothing is sent when you are not editing a product.
 * **Your list of tracking forms.** On the settings page and in the block editor, the plugin asks the collector which forms your account has, sending only your account id and the access token the service issued when you linked. Only each form's name and its short code come back. The answer is cached for twelve hours.
 * **Placing a tracking form on a page.** If you place one of your MyVitalAssistant forms with the block or the shortcode, that page loads the form's script from the collector when a visitor views it, and what the visitor types is sent to the collector when they submit. The form itself is stored by the service rather than on this site. Pages with no form placed on them are unaffected.
+* **A form that asks as a conversation.** If you set one of your forms to ask its questions as a conversation with an AI assistant (a setting in your MyVitalAssistant account, not on this site), each message the visitor sends goes to the collector as they send it, with the answers given so far. The collector passes it, with your business's name and the form's own questions, to Anthropic's Claude model, which suggests the next question; Anthropic's [commercial terms](https://www.anthropic.com/legal/commercial-terms) and [privacy policy](https://www.anthropic.com/legal/privacy) cover that processing. The service stores none of the conversation: the lead reaches your CRM as an ordinary form submission when the visitor presses Send. To cap how often the assistant can be asked, the visitor's IP address is counted for an hour. If the visitor presses the microphone, their own browser's speech recognition turns their speech into text, and some browsers run that on their maker's servers.
+* **A form that sends visitors on with their answers.** If you set a form to send visitors to a web address of your choosing after they submit, and tick the box to add their answers, those answers travel in that address to the page you chose, where that page, its analytics and the visitor's browser history can read them. Off unless you tick it.
 * **A daily heartbeat.** Once a day the plugin pings the collector with your account id, your plugin version and your WordPress version, so your MyVitalAssistant dashboard can tell you the install is alive and warn you when something needs attention. On a site running WooCommerce it also sends your WooCommerce version, your store currency, and the name, folder and version number of your active commerce and CRM plugins, so the dashboard can warn you when one of those extensions changes what your order data means. That plugin list is sent only when WooCommerce is present, because that is the only situation the warning applies to. No other plugin list, no post content, no user accounts and no customer records are sent by the heartbeat. It also fetches your own home page from your server once a day to warn you if an old hand pasted tracking tag is still present and double counting.
 
 This data is processed under the MyVitalAssistant [terms of service](https://myvitalassistant.com/terms) and [privacy policy](https://myvitalassistant.com/privacy). You are responsible for disclosing your use of visitor tracking in your own site's privacy policy, and for any visitor consent your jurisdiction requires.
@@ -59,7 +65,7 @@ Yes. The plugin is a connector for the service and does nothing until you connec
 
 = What data leaves my site? =
 
-See the External services section above for the complete list. In short: visitor tracking beacons, form submissions with their attribution, an optional WooCommerce order feed you switch on deliberately, and a daily heartbeat that reports your versions and, on a store, which commerce plugins are active. Nothing else. Order meta beyond an explicit allow list never leaves your server, and the tracking path forwards only its own attribution cookie, never the rest of your visitors' cookies.
+See the External services section above for the complete list. In short: visitor tracking beacons, form submissions with their attribution (and, on a form you set to ask as a conversation, each message as the visitor sends it), an optional WooCommerce order feed you switch on deliberately, and a daily heartbeat that reports your versions and, on a store, which commerce plugins are active. Nothing else. (The optional InfusedWoo settings download is built on your site and handed to your browser; it is not sent to us.) Order meta beyond an explicit allow list never leaves your server, and the tracking path forwards only its own attribution cookie, never the rest of your visitors' cookies.
 
 = Does it slow my site down? =
 
@@ -67,17 +73,52 @@ No. The tracking script loads async. Form captures are sent without blocking, wi
 
 = What about GDPR and visitor consent? =
 
-The plugin tracks visitors on behalf of your business, so the same obligations apply as with any analytics or attribution tool: disclose it in your privacy policy and gather whatever consent your jurisdiction requires. The visitor id is anonymous and the attribution cookie contains no personal information; form submissions carry the personal data your visitor typed, which is sent to your own MyVitalAssistant account.
+The plugin tracks visitors on behalf of your business, so the same obligations apply as with any analytics or attribution tool: disclose it in your privacy policy and gather whatever consent your jurisdiction requires. The visitor id is anonymous and the attribution cookie contains no personal information; form submissions carry the personal data your visitor typed, which is sent to your own MyVitalAssistant account. A form you set to ask as a conversation also sends what the visitor says to Anthropic's AI model, as described under External services, so name that in your privacy policy too if you use one.
 
 = What happens when I deactivate or uninstall? =
 
-Deactivating stops everything immediately: no script tag, no proxy, no captures, no daily ping. Uninstalling also deletes the plugin's stored settings and its capture log. Nothing else was ever stored on your site.
+Deactivating stops everything immediately: no script tag, no proxy, no captures, no daily ping. Uninstalling also deletes the plugin's stored settings, its capture log and the CRM choices saved on your products. Nothing else was ever stored on your site.
 
 = Can I use it without WooCommerce? =
 
 Yes. Order sync is a separate opt in and everything else works without WooCommerce installed.
 
 == Changelog ==
+
+= 1.6.10 =
+* Settings page: the form capture activity list is tucked under a Troubleshooting heading, and the migration read-out downloads (InfusedWoo and payment plans) now appear only when support turns them on for a site. Nothing about what the plugin sends has changed.
+
+= 1.6.9 =
+* Checkout fields: you can choose, in your MyVitalAssistant account, which checkout details (order meta) are sent with an order so they can be written onto the order in your CRM. Only the fields you choose are sent. The plugin also tells your account the NAMES of the order meta keys it sees, never their values, so you can pick from a list. A passport number or any other checkout detail you do not choose never leaves your site.
+* Past orders: when your account asks for it (automatically after you save a field choice, or when you press a button there), the plugin sends your past orders again so their checkout details can be written onto the matching CRM orders. It checks hourly. Orders are sent the same way as before, to the same place, and sending one twice never duplicates it.
+* Trips for a form: with the order sync key, the plugin tells your account the products you have on sale (titles, stock status and categories only) so a form can offer them as a choice and keep the list current by itself.
+* SUMO Payment Plans read-out: the download now also lists each product's own plan settings (deposit rule and balance date). It is read only, sends nothing, and holds no customer details.
+
+= 1.6.8 =
+* The menu mark is drawn at a fixed size so a theme or another plugin cannot stretch it over the menu label.
+
+= 1.6.7 =
+* The MyVitalAssistant menu item now shows the MyVitalAssistant mark instead of a generic icon.
+
+= 1.6.6 =
+* A "Payment plan details" download on the settings page, shown only where a payment plans plugin is active. It is one file made on your site and handed to your browser, showing how deposits and instalments are stored and a few example bookings. Nothing is sent anywhere and nothing is changed; no customer name, contact detail or user id is included.
+* The MyVitalAssistant product tab now shows without an order sync key, and accepts a typed numeric id.
+
+= 1.6.5 =
+* A MyVitalAssistant tab on each WooCommerce product and variation, like the Keap tab InfusedWoo adds: choose which product in your CRM a sale of it is (or which subscription plan) and the tags a buyer gets once they have paid. The lists come from your MyVitalAssistant account, so this site never holds a CRM key. Where you have chosen nothing, the fields InfusedWoo saved on the same product are used, and the SKU after that.
+* The InfusedWoo settings download now also includes InfusedWoo's automation recipes, which the first version missed.
+
+= 1.6.4 =
+* On a site running InfusedWoo, the settings page offers a Download InfusedWoo settings button: one file of the Keap setup InfusedWoo keeps on your products and in its own settings, made on your site and handed to your browser. Nothing is sent anywhere, orders and customers are not included, and passwords, keys, tokens and licence keys are blanked.
+* MyVitalAssistant is now a menu item of its own in the WordPress admin menu, with an icon, instead of a page under Settings, and the plugin's row of the Plugins screen links to it.
+
+= 1.6.3 =
+* If you switch on Tracking Forms in your MyVitalAssistant account, the tracking script now reads the questions on the forms your pages show (their labels and choices, never what a visitor types) once per page per visitor per day, so you can recreate one in MyVitalAssistant, including forms that load by script. Your /vt/ path now relays that small reader and its report like the rest of the tracking.
+
+= 1.6.2 =
+* The "Refresh this list" link under your tracking forms, and the editor block's "Set up forms" button, now open the plugin's settings page. Both pointed at an address WordPress refused with "Sorry, you are not allowed to access this page."
+* Tested with WordPress 7.1.
+* The External services section now describes forms you set to ask as a conversation with an AI assistant, and forms that send visitors on to a web address with their answers.
 
 = 1.6.1 =
 * Placed forms no longer disappear from live pages. Saving your settings cleared the account token behind the scenes, so once the twelve hour cache expired the form stopped resolving and visitors saw nothing where it should have been. Re-saving with the same email could not bring it back either, which is what the previous release told you to do. Both are fixed, and an affected site recovers on its next save.
